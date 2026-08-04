@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { colorizeTiles } from "./color";
-import type { GeometryTile, SourceImage } from "./types";
+import type { GeometryTile, RasterMask, SourceImage } from "./types";
 
 const tile: GeometryTile = {
   id: "tile",
@@ -37,5 +37,25 @@ describe("tile color sampling", () => {
     expect(result.b).toBeLessThan(20);
     expect(result.a).toBeGreaterThan(0.4);
     expect(result.a).toBeLessThan(0.7);
+  });
+
+  it("weights samples by the visible part of a depth mask", () => {
+    const image: SourceImage = {
+      width: 4,
+      height: 2,
+      data: new Uint8ClampedArray([
+        255, 0, 0, 255, 255, 0, 0, 255, 0, 0, 255, 255, 0, 0, 255, 255,
+        255, 0, 0, 255, 255, 0, 0, 255, 0, 0, 255, 255, 0, 0, 255, 255
+      ])
+    };
+    const mask: RasterMask = {
+      id: "left",
+      width: 4,
+      height: 2,
+      alpha: new Uint8ClampedArray([255, 255, 0, 0, 255, 255, 0, 0])
+    };
+    const result = colorizeTiles([tile], image, "average", mask)[0].fill;
+    expect(result.r).toBeGreaterThan(220);
+    expect(result.b).toBeLessThan(70);
   });
 });

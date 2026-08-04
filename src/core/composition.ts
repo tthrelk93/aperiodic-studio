@@ -1,8 +1,9 @@
 import { Delaunay } from "d3-delaunay";
 import { bounds, boxesIntersect, intersectPolygons, polygonCentroid, seededRandom } from "./math";
 import { colorizeTiles } from "./color";
+import { scaleForBand, targetCountForBand } from "./depth";
 import { generateGeometry } from "./generators";
-import type { Artwork, GeometryTile, RegionPolygon, RenderSettings, SourceImage, TilingKind } from "./types";
+import type { Artwork, ArtworkLayer, GeometryTile, RasterMask, RegionPolygon, RenderSettings, SourceImage, TilingKind } from "./types";
 import { TILING_LABELS } from "./types";
 
 function buildRegions(
@@ -50,7 +51,8 @@ function buildRegions(
 function mixGeometry(
   width: number,
   height: number,
-  settings: RenderSettings
+  settings: RenderSettings,
+  targetTileCount = settings.targetTileCount
 ): { tiles: GeometryTile[]; regions: RegionPolygon[] } {
   const systems = settings.systems.length >= 2 ? settings.systems : (["penrose", "spectre"] as TilingKind[]);
   const regions = buildRegions(width, height, settings.mix.regionCount, systems, settings.seed);
@@ -62,7 +64,7 @@ function mixGeometry(
         system,
         width,
         height,
-        settings.targetTileCount,
+        targetTileCount,
         settings.rotation + index * 11,
         settings.phase,
         settings.seed + index * 101
@@ -83,39 +85,89 @@ function mixGeometry(
   return { tiles: output, regions };
 }
 
-export function generateArtworks(image: SourceImage, settings: RenderSettings): Artwork[] {
+function activeDepthMasks(settings: RenderSettings, masks: RasterMask[]): RasterMask[] {
+  if (!settings.depth.enabled || settings.depth.nearScale <= 1.001 || masks.length === 0) return [];
+  return masks
+    .slice(0, settings.depth.bandCount)
+    .filter((mask) => mask.alpha.some((value) => value > 0));
+}
+
+function systemLayers(
+  image: SourceImage,
+  settings: RenderSettings,
+  system: TilingKind,
+  systemIndex: number,
+  masks: RasterMask[]
+): ArtworkLayer[] {
+  if (masks.length === 0) {
+    const geometry = generateGeometry(
+      system,
+      image.width,
+      image.height,
+      settings.targetTileCount,
+      settings.rotation,
+      settings.phase,
+      settings.seed + systemIndex * 101
+    );
+    return [{ id: `${system}-base`, scale: 1, tiles: colorizeTiles(geometry, image, settings.sampling) }];
+  }
+  return masks.map((mask, bandIndex) => {
+    const scale = scaleForBand(bandIndex, settings.depth.bandCount, settings.depth.nearScale);
+    const geometry = generateGeometry(
+      system,
+      image.width,
+      image.height,
+      targetCountForBand(settings.targetTileCount, scale),
+      settings.rotation,
+      settings.phase,
+      settings.seed + systemIndex * 101
+    );
+    return {
+      id: `${system}-${mask.id}`,
+      scale,
+      maskId: mask.id,
+      tiles: colorizeTiles(geometry, image, settings.sampling, mask)
+    };
+  });
+}
+
+export function generateArtworks(image: SourceImage, settings: RenderSettings, masks: RasterMask[] = []): Artwork[] {
   const { width, height } = image;
+  const depthMasks = activeDepthMasks(settings, masks);
   if (settings.mode === "mixed") {
-    const mixed = mixGeometry(width, height, settings);
+    const layerInputs = depthMasks.length > 0 ? depthMasks : [undefined];
+    let regions: RegionPolygon[] | undefined;
+    const layers = layerInputs.map((mask, bandIndex) => {
+      const scale = mask ? scaleForBand(bandIndex, settings.depth.bandCount, settings.depth.nearScale) : 1;
+      const mixed = mixGeometry(width, height, settings, targetCountForBand(settings.targetTileCount, scale));
+      regions ??= mixed.regions;
+      return {
+        id: mask ? `mixed-${mask.id}` : "mixed-base",
+        scale,
+        maskId: mask?.id,
+        tiles: colorizeTiles(mixed.tiles, image, settings.sampling, mask)
+      };
+    });
     return [
       {
         id: "mixed",
         label: "Mixed systems",
         width,
         height,
-        tiles: colorizeTiles(mixed.tiles, image, settings.sampling),
-        regions: mixed.regions
+        layers,
+        regions
       }
     ];
   }
   const systems = settings.mode === "single" ? [settings.systems[0] ?? "penrose"] : settings.systems;
   return systems.map((system, index) => {
-    const geometry = generateGeometry(
-      system,
-      width,
-      height,
-      settings.targetTileCount,
-      settings.rotation,
-      settings.phase,
-      settings.seed + index * 101
-    );
     return {
       id: system,
       label: TILING_LABELS[system],
       system,
       width,
       height,
-      tiles: colorizeTiles(geometry, image, settings.sampling)
+      layers: systemLayers(image, settings, system, index, depthMasks)
     };
   });
 }

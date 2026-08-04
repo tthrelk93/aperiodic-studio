@@ -5,6 +5,12 @@ interface ControlsProps {
   settings: RenderSettings;
   onChange: (settings: RenderSettings) => void;
   tileCount?: number;
+  depthReady: boolean;
+  subjectReady: boolean;
+  analysisStatus?: string;
+  onDepthToggle: (enabled: boolean) => void;
+  onSubjectToggle: (enabled: boolean) => void;
+  onEditDepth: () => void;
 }
 
 const SYSTEMS: TilingKind[] = ["penrose", "ammann-beenker", "spectre"];
@@ -13,8 +19,19 @@ function FieldLabel({ children, value }: { children: React.ReactNode; value?: Re
   return <div className="field-label"><span>{children}</span>{value !== undefined && <strong>{value}</strong>}</div>;
 }
 
-export default function Controls({ settings, onChange, tileCount }: ControlsProps) {
+export default function Controls({
+  settings,
+  onChange,
+  tileCount,
+  depthReady,
+  subjectReady,
+  analysisStatus,
+  onDepthToggle,
+  onSubjectToggle,
+  onEditDepth
+}: ControlsProps) {
   const patch = (changes: Partial<RenderSettings>) => onChange({ ...settings, ...changes });
+  const patchDepth = (changes: Partial<RenderSettings["depth"]>) => patch({ depth: { ...settings.depth, ...changes } });
   const minimumSystems = settings.mode === "single" ? 1 : 2;
   const toggleSystem = (system: TilingKind) => {
     if (settings.mode === "single") {
@@ -76,6 +93,59 @@ export default function Controls({ settings, onChange, tileCount }: ControlsProp
           onChange={(event) => patch({ targetTileCount: Number(event.target.value) })}
         />
         <div className="range-hints"><span>Coarse</span><span>Fine</span></div>
+
+        <div className="depth-toggle toggle-row">
+          <div>
+            <FieldLabel>Depth-aware size</FieldLabel>
+            <small>Near tiles grow; distant density stays fixed</small>
+          </div>
+          <button
+            type="button"
+            aria-label="Depth-aware size"
+            className={`switch ${settings.depth.enabled ? "on" : ""}`}
+            aria-pressed={settings.depth.enabled}
+            onClick={() => onDepthToggle(!settings.depth.enabled)}
+          ><span /></button>
+        </div>
+
+        {settings.depth.enabled && (
+          <div className="depth-controls">
+            <FieldLabel value={`${settings.depth.nearScale.toFixed(2)}×`}>Near tile size</FieldLabel>
+            <input aria-label="Near tile size" type="range" min="1" max="4" step="0.05" value={settings.depth.nearScale} onChange={(event) => patchDepth({ nearScale: Number(event.target.value) })}/>
+
+            <FieldLabel value={settings.depth.bandCount}>Depth bands</FieldLabel>
+            <input aria-label="Depth bands" type="range" min="3" max="6" step="1" value={settings.depth.bandCount} onChange={(event) => patchDepth({ bandCount: Number(event.target.value) })}/>
+
+            <FieldLabel value={settings.depth.smoothing}>Smoothing</FieldLabel>
+            <input aria-label="Depth smoothing" type="range" min="0" max="100" step="1" value={settings.depth.smoothing} onChange={(event) => patchDepth({ smoothing: Number(event.target.value) })}/>
+
+            <FieldLabel value={`${settings.depth.feather}px`}>Band feather</FieldLabel>
+            <input aria-label="Depth band feather" type="range" min="0" max="32" step="1" value={settings.depth.feather} onChange={(event) => patchDepth({ feather: Number(event.target.value) })}/>
+
+            <FieldLabel value={`${Math.round(settings.depth.edgeProtection * 100)}%`}>Edge protection</FieldLabel>
+            <input aria-label="Edge protection" type="range" min="0" max="1" step="0.01" value={settings.depth.edgeProtection} onChange={(event) => patchDepth({ edgeProtection: Number(event.target.value) })}/>
+
+            <div className="toggle-row depth-subtoggle">
+              <FieldLabel>Invert near / far</FieldLabel>
+              <button type="button" className={`switch ${settings.depth.invert ? "on" : ""}`} aria-pressed={settings.depth.invert} onClick={() => patchDepth({ invert: !settings.depth.invert })}><span /></button>
+            </div>
+
+            <div className="toggle-row depth-subtoggle">
+              <div><FieldLabel>Subject emphasis</FieldLabel><small>{subjectReady ? "Subject map ready" : "Optional · 44 MB first use"}</small></div>
+              <button type="button" aria-label="Subject emphasis" className={`switch ${settings.depth.subjectEnabled ? "on" : ""}`} aria-pressed={settings.depth.subjectEnabled} onClick={() => onSubjectToggle(!settings.depth.subjectEnabled)}><span /></button>
+            </div>
+
+            {settings.depth.subjectEnabled && (
+              <>
+                <FieldLabel value={`${Math.round(settings.depth.subjectBoost * 100)}%`}>Subject boost</FieldLabel>
+                <input aria-label="Subject boost" type="range" min="0" max="1" step="0.01" value={settings.depth.subjectBoost} onChange={(event) => patchDepth({ subjectBoost: Number(event.target.value) })}/>
+              </>
+            )}
+
+            <button className="edit-depth-button" type="button" disabled={!depthReady} onClick={onEditDepth}>Edit depth &amp; subject maps</button>
+            <div className={`analysis-status ${depthReady ? "ready" : ""}`}><span />{analysisStatus ?? (depthReady ? "Depth map ready" : "Waiting for depth analysis")}</div>
+          </div>
+        )}
 
         <FieldLabel value={`${settings.rotation}°`}>Pattern rotation</FieldLabel>
         <input

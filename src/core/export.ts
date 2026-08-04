@@ -1,5 +1,5 @@
 import { formatNumber } from "./math";
-import type { Artwork, RenderSettings, TilePolygon } from "./types";
+import type { Artwork, ArtworkLayer, RasterMask, RenderSettings, TilePolygon } from "./types";
 
 function escapeXml(value: string): string {
   return value.replace(/[<>&"']/g, (character) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;", '"': "&quot;", "'": "&apos;" })[character]!);
@@ -25,46 +25,47 @@ function panelLayout(artworks: Artwork[]): { width: number; height: number; pane
   };
 }
 
-function artworkSvg(artwork: Artwork, settings: RenderSettings, prefix: string): string {
+function layerSvg(layer: ArtworkLayer, settings: RenderSettings, maskId?: string): string {
   const stroke = settings.border.enabled ? settings.border.color : "none";
   const strokeWidth = settings.border.enabled ? settings.border.width : 0;
-  const groups = new Map<string, TilePolygon[]>();
-  for (const tile of artwork.tiles) {
-    const collection = groups.get(tile.system) ?? [];
-    collection.push(tile);
-    groups.set(tile.system, collection);
-  }
+  const mask = maskId ? ` mask="url(#${maskId})"` : "";
+  return `<g data-layer="${escapeXml(layer.id)}" data-scale="${formatNumber(layer.scale)}"${mask}>${layer.tiles
+    .map(
+      (tile) =>
+        `<polygon data-system="${tile.system}" points="${points(tile)}" fill="${color(tile)}" stroke="${stroke}" stroke-width="${formatNumber(strokeWidth)}" stroke-linejoin="round"/>`
+    )
+    .join("")}</g>`;
+}
+
+function artworkSvg(
+  artwork: Artwork,
+  settings: RenderSettings,
+  prefix: string,
+  maskDataUrls: ReadonlyMap<string, string>
+): string {
   const defs: string[] = [];
   const content: string[] = [];
-  if (artwork.regions) {
-    const systems = [...new Set(artwork.regions.map((region) => region.system))];
-    for (const system of systems) {
-      const maskId = `${prefix}-mask-${system}`;
-      const polygons = artwork.regions
-        .filter((region) => region.system === system)
-        .map((region) => `<polygon points="${region.vertices.map((point) => `${formatNumber(point.x)},${formatNumber(point.y)}`).join(" ")}" fill="white"/>`)
-        .join("");
-      defs.push(`<mask id="${maskId}" maskUnits="userSpaceOnUse" x="0" y="0" width="${artwork.width}" height="${artwork.height}">${polygons}</mask>`);
+  for (const layer of artwork.layers) {
+    let maskId: string | undefined;
+    if (layer.maskId) {
+      const source = maskDataUrls.get(layer.maskId);
+      if (source) {
+        maskId = `${prefix}-${layer.maskId}`;
+        defs.push(
+          `<mask id="${maskId}" maskUnits="userSpaceOnUse" x="0" y="0" width="${formatNumber(artwork.width)}" height="${formatNumber(artwork.height)}" style="mask-type:alpha"><image href="${source}" x="0" y="0" width="${formatNumber(artwork.width)}" height="${formatNumber(artwork.height)}" preserveAspectRatio="none"/></mask>`
+        );
+      }
     }
-    if (settings.mix.feather > 0) {
-      defs.push(`<filter id="${prefix}-feather" x="-20%" y="-20%" width="140%" height="140%"><feGaussianBlur stdDeviation="${formatNumber(settings.mix.feather)}"/></filter>`);
-    }
-  }
-  for (const [system, tiles] of groups) {
-    const mask = artwork.regions ? ` mask="url(#${prefix}-mask-${system})"` : "";
-    content.push(`<g data-system="${system}"${mask}>${tiles
-      .map(
-        (tile) =>
-          `<polygon points="${points(tile)}" fill="${color(tile)}" stroke="${stroke}" stroke-width="${formatNumber(strokeWidth)}" stroke-linejoin="round"/>`
-      )
-      .join("")}</g>`);
+    content.push(layerSvg(layer, settings, maskId));
   }
   if (artwork.regions && settings.mix.seamWidth > 0) {
     const seamPolygons = artwork.regions
       .map((region) => `<polygon points="${region.vertices.map((point) => `${formatNumber(point.x)},${formatNumber(point.y)}`).join(" ")}"/>`)
       .join("");
     if (settings.mix.feather > 0) {
-      content.push(`<g fill="none" stroke="${settings.mix.seamColor}" stroke-opacity="0.55" stroke-width="${formatNumber(settings.mix.seamWidth + settings.mix.feather)}" filter="url(#${prefix}-feather)">${seamPolygons}</g>`);
+      const filterId = `${prefix}-feather`;
+      defs.push(`<filter id="${filterId}" x="-20%" y="-20%" width="140%" height="140%"><feGaussianBlur stdDeviation="${formatNumber(settings.mix.feather)}"/></filter>`);
+      content.push(`<g fill="none" stroke="${settings.mix.seamColor}" stroke-opacity="0.55" stroke-width="${formatNumber(settings.mix.seamWidth + settings.mix.feather)}" filter="url(#${filterId})">${seamPolygons}</g>`);
     }
     content.push(
       `<g fill="none" stroke="${settings.mix.seamColor}" stroke-width="${formatNumber(settings.mix.seamWidth)}" stroke-linejoin="round">${seamPolygons}</g>`
@@ -73,14 +74,18 @@ function artworkSvg(artwork: Artwork, settings: RenderSettings, prefix: string):
   return `${defs.length ? `<defs>${defs.join("")}</defs>` : ""}${content.join("")}`;
 }
 
-export function buildSvg(artworks: Artwork[], settings: RenderSettings): string {
+export function buildSvg(
+  artworks: Artwork[],
+  settings: RenderSettings,
+  maskDataUrls: ReadonlyMap<string, string> = new Map()
+): string {
   const layout = panelLayout(artworks);
   const panels = layout.panels
     .map(({ artwork, x, y }, index) => {
       const label = artworks.length > 1
         ? `<text x="${formatNumber(artwork.width / 2)}" y="${formatNumber(-Math.max(8, artwork.height * 0.016))}" text-anchor="middle" font-family="system-ui, sans-serif" font-size="${formatNumber(Math.max(18, artwork.height * 0.026))}" fill="#171813">${escapeXml(artwork.label)}</text>`
         : "";
-      return `<g transform="translate(${formatNumber(x)} ${formatNumber(y)})">${label}${artworkSvg(artwork, settings, `panel-${index}`)}</g>`;
+      return `<g transform="translate(${formatNumber(x)} ${formatNumber(y)})">${label}${artworkSvg(artwork, settings, `panel-${index}`, maskDataUrls)}</g>`;
     })
     .join("");
   const background = settings.background.transparent
@@ -89,29 +94,83 @@ export function buildSvg(artworks: Artwork[], settings: RenderSettings): string 
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${formatNumber(layout.width)} ${formatNumber(layout.height)}" width="${formatNumber(layout.width)}" height="${formatNumber(layout.height)}"><metadata>${escapeXml(JSON.stringify({ generator: "Aperiodic Studio", settings }))}</metadata>${background}${panels}</svg>`;
 }
 
-function pathPolygon(context: CanvasRenderingContext2D, tile: TilePolygon): void {
+function pathPolygon(context: CanvasRenderingContext2D, vertices: TilePolygon["vertices"]): void {
   context.beginPath();
-  tile.vertices.forEach((point, index) => {
+  vertices.forEach((point, index) => {
     if (index === 0) context.moveTo(point.x, point.y);
     else context.lineTo(point.x, point.y);
   });
   context.closePath();
 }
 
-export function drawArtworkForExport(context: CanvasRenderingContext2D, artwork: Artwork, settings: RenderSettings): void {
-  for (const tile of artwork.tiles) {
-    pathPolygon(context, tile);
+function drawTiles(context: CanvasRenderingContext2D, layer: ArtworkLayer, settings: RenderSettings): void {
+  context.lineJoin = "round";
+  for (const tile of layer.tiles) {
+    pathPolygon(context, tile.vertices);
     context.fillStyle = color(tile);
     context.fill();
     if (settings.border.enabled && settings.border.width > 0) {
       context.strokeStyle = settings.border.color;
       context.lineWidth = settings.border.width;
-      context.lineJoin = "round";
       context.stroke();
     }
   }
+}
+
+function maskCanvas(mask: RasterMask): HTMLCanvasElement {
+  const canvas = document.createElement("canvas");
+  canvas.width = mask.width;
+  canvas.height = mask.height;
+  const context = canvas.getContext("2d");
+  if (!context) return canvas;
+  const pixels = new Uint8ClampedArray(mask.width * mask.height * 4);
+  for (let index = 0; index < mask.alpha.length; index += 1) {
+    pixels[index * 4] = 255;
+    pixels[index * 4 + 1] = 255;
+    pixels[index * 4 + 2] = 255;
+    pixels[index * 4 + 3] = mask.alpha[index];
+  }
+  context.putImageData(new ImageData(pixels, mask.width, mask.height), 0, 0);
+  return canvas;
+}
+
+function maskDataUrls(masks: RasterMask[]): Map<string, string> {
+  return new Map(masks.map((mask) => [mask.id, maskCanvas(mask).toDataURL("image/png")]));
+}
+
+function renderArtwork(
+  artwork: Artwork,
+  settings: RenderSettings,
+  masks: ReadonlyMap<string, HTMLCanvasElement>,
+  scale: number
+): HTMLCanvasElement {
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.max(1, Math.round(artwork.width * scale));
+  canvas.height = Math.max(1, Math.round(artwork.height * scale));
+  const context = canvas.getContext("2d");
+  if (!context) return canvas;
+  for (const layer of artwork.layers) {
+    const layerCanvas = document.createElement("canvas");
+    layerCanvas.width = canvas.width;
+    layerCanvas.height = canvas.height;
+    const layerContext = layerCanvas.getContext("2d");
+    if (!layerContext) continue;
+    layerContext.scale(scale, scale);
+    drawTiles(layerContext, layer, settings);
+    if (layer.maskId) {
+      const mask = masks.get(layer.maskId);
+      if (mask) {
+        layerContext.setTransform(1, 0, 0, 1, 0, 0);
+        layerContext.globalCompositeOperation = "destination-in";
+        layerContext.imageSmoothingEnabled = true;
+        layerContext.drawImage(mask, 0, 0, layerCanvas.width, layerCanvas.height);
+      }
+    }
+    context.drawImage(layerCanvas, 0, 0);
+  }
   if (artwork.regions && settings.mix.seamWidth > 0) {
     context.save();
+    context.scale(scale, scale);
     context.strokeStyle = settings.mix.seamColor;
     context.lineWidth = settings.mix.seamWidth;
     if (settings.mix.feather > 0) {
@@ -119,11 +178,12 @@ export function drawArtworkForExport(context: CanvasRenderingContext2D, artwork:
       context.shadowBlur = settings.mix.feather * 2;
     }
     for (const region of artwork.regions) {
-      pathPolygon(context, { ...artwork.tiles[0], vertices: region.vertices });
+      pathPolygon(context, region.vertices);
       context.stroke();
     }
     context.restore();
   }
+  return canvas;
 }
 
 export function downloadText(contents: string, filename: string, type: string): void {
@@ -134,12 +194,18 @@ export function downloadText(contents: string, filename: string, type: string): 
   setTimeout(() => URL.revokeObjectURL(link.href), 1000);
 }
 
-export function downloadSvg(artworks: Artwork[], settings: RenderSettings, filename = "aperiodic-art.svg"): void {
-  downloadText(buildSvg(artworks, settings), filename, "image/svg+xml");
+export async function downloadSvg(
+  artworks: Artwork[],
+  masks: RasterMask[],
+  settings: RenderSettings,
+  filename = "aperiodic-art.svg"
+): Promise<void> {
+  downloadText(buildSvg(artworks, settings, maskDataUrls(masks)), filename, "image/svg+xml");
 }
 
 export async function downloadPng(
   artworks: Artwork[],
+  masks: RasterMask[],
   settings: RenderSettings,
   outputWidth: number,
   filename = "aperiodic-art.png"
@@ -151,22 +217,19 @@ export async function downloadPng(
   canvas.height = Math.round(layout.height * scale);
   const context = canvas.getContext("2d");
   if (!context) throw new Error("PNG export is unavailable in this browser.");
-  context.scale(scale, scale);
   if (!settings.background.transparent) {
     context.fillStyle = settings.background.color;
-    context.fillRect(0, 0, layout.width, layout.height);
+    context.fillRect(0, 0, canvas.width, canvas.height);
   }
+  const maskCanvases = new Map(masks.map((mask) => [mask.id, maskCanvas(mask)]));
   for (const { artwork, x, y } of layout.panels) {
-    context.save();
-    context.translate(x, y);
     if (artworks.length > 1) {
       context.fillStyle = "#171813";
-      context.font = `${Math.max(18, artwork.height * 0.026)}px system-ui, sans-serif`;
+      context.font = `${Math.max(18, artwork.height * 0.026) * scale}px system-ui, sans-serif`;
       context.textAlign = "center";
-      context.fillText(artwork.label, artwork.width / 2, -Math.max(8, artwork.height * 0.016));
+      context.fillText(artwork.label, (x + artwork.width / 2) * scale, (y - Math.max(8, artwork.height * 0.016)) * scale);
     }
-    drawArtworkForExport(context, artwork, settings);
-    context.restore();
+    context.drawImage(renderArtwork(artwork, settings, maskCanvases, scale), Math.round(x * scale), Math.round(y * scale));
   }
   const blob = await new Promise<Blob>((resolve, reject) =>
     canvas.toBlob((value) => (value ? resolve(value) : reject(new Error("PNG encoding failed."))), "image/png")

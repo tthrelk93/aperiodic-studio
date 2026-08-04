@@ -1,17 +1,29 @@
-import { useEffect, useRef } from "react";
-import type { Artwork, Camera, RenderSettings } from "../core/types";
+import { useEffect, useMemo, useRef } from "react";
+import type {
+  Artwork,
+  ArtworkLayer,
+  Camera,
+  DepthAnalysis,
+  PreviewMode,
+  RasterMask,
+  RenderSettings,
+  ScalarField,
+  TilePolygon
+} from "../core/types";
 
 interface CanvasViewProps {
   artwork?: Artwork;
+  masks: RasterMask[];
+  analysis?: DepthAnalysis;
   settings: RenderSettings;
   camera: Camera;
   onCameraChange: (camera: Camera) => void;
   originalUrl?: string;
-  showOriginal: boolean;
+  previewMode: PreviewMode;
   busy: boolean;
 }
 
-function rgba(fill: Artwork["tiles"][number]["fill"]): string {
+function rgba(fill: TilePolygon["fill"]): string {
   return `rgba(${fill.r}, ${fill.g}, ${fill.b}, ${fill.a})`;
 }
 
@@ -27,13 +39,90 @@ function checkerboard(context: CanvasRenderingContext2D, width: number, height: 
   }
 }
 
+function pathPolygon(context: CanvasRenderingContext2D, vertices: TilePolygon["vertices"]): void {
+  context.beginPath();
+  vertices.forEach((point, index) => {
+    if (index === 0) context.moveTo(point.x, point.y);
+    else context.lineTo(point.x, point.y);
+  });
+  context.closePath();
+}
+
+function drawLayer(
+  context: CanvasRenderingContext2D,
+  layer: ArtworkLayer,
+  settings: RenderSettings,
+  left: number,
+  top: number,
+  zoom: number
+): void {
+  context.save();
+  context.translate(left, top);
+  context.scale(zoom, zoom);
+  context.lineJoin = "round";
+  for (const tile of layer.tiles) {
+    pathPolygon(context, tile.vertices);
+    context.fillStyle = rgba(tile.fill);
+    context.fill();
+    if (settings.border.enabled && settings.border.width > 0) {
+      context.strokeStyle = settings.border.color;
+      context.lineWidth = settings.border.width;
+      context.stroke();
+    }
+  }
+  context.restore();
+}
+
+function maskCanvas(mask: RasterMask): HTMLCanvasElement {
+  const canvas = document.createElement("canvas");
+  canvas.width = mask.width;
+  canvas.height = mask.height;
+  const context = canvas.getContext("2d");
+  if (!context) return canvas;
+  const pixels = new Uint8ClampedArray(mask.width * mask.height * 4);
+  for (let index = 0; index < mask.alpha.length; index += 1) {
+    pixels[index * 4] = 255;
+    pixels[index * 4 + 1] = 255;
+    pixels[index * 4 + 2] = 255;
+    pixels[index * 4 + 3] = mask.alpha[index];
+  }
+  context.putImageData(new ImageData(pixels, mask.width, mask.height), 0, 0);
+  return canvas;
+}
+
+function fieldCanvas(field: ScalarField, mode: "depth" | "scale" | "subject"): HTMLCanvasElement {
+  const canvas = document.createElement("canvas");
+  canvas.width = field.width;
+  canvas.height = field.height;
+  const context = canvas.getContext("2d");
+  if (!context) return canvas;
+  const pixels = new Uint8ClampedArray(field.width * field.height * 4);
+  for (let index = 0; index < field.data.length; index += 1) {
+    const value = field.data[index] / 255;
+    if (mode === "scale") {
+      pixels[index * 4] = Math.round(70 + value * 185);
+      pixels[index * 4 + 1] = Math.round(130 + (1 - Math.abs(value - 0.5) * 2) * 100);
+      pixels[index * 4 + 2] = Math.round(245 - value * 190);
+    } else {
+      pixels[index * 4] = field.data[index];
+      pixels[index * 4 + 1] = field.data[index];
+      pixels[index * 4 + 2] = field.data[index];
+    }
+    pixels[index * 4 + 3] = 255;
+  }
+  context.putImageData(new ImageData(pixels, field.width, field.height), 0, 0);
+  return canvas;
+}
+
 export default function CanvasView({
   artwork,
+  masks,
+  analysis,
   settings,
   camera,
   onCameraChange,
   originalUrl,
-  showOriginal,
+  previewMode,
   busy
 }: CanvasViewProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -42,6 +131,18 @@ export default function CanvasView({
   const pointers = useRef(new Map<number, { x: number; y: number }>());
   const dragStart = useRef<{ x: number; y: number; panX: number; panY: number } | undefined>(undefined);
   const pinchStart = useRef<{ distance: number; zoom: number } | undefined>(undefined);
+
+  const maskCanvases = useMemo(
+    () => new Map(masks.map((mask) => [mask.id, maskCanvas(mask)])),
+    [masks]
+  );
+  const previewCanvas = useMemo(() => {
+    if (!analysis) return undefined;
+    if (previewMode === "depth") return fieldCanvas(analysis.effectiveDepth, "depth");
+    if (previewMode === "scale") return fieldCanvas(analysis.scaleField, "scale");
+    if (previewMode === "subject" && analysis.subject) return fieldCanvas(analysis.subject, "subject");
+    return undefined;
+  }, [analysis, previewMode]);
 
   useEffect(() => {
     if (!originalUrl) {
@@ -69,7 +170,7 @@ export default function CanvasView({
       canvas.style.height = `${rect.height}px`;
       const context = canvas.getContext("2d");
       if (!context) return;
-      context.scale(ratio, ratio);
+      context.setTransform(ratio, 0, 0, ratio, 0, 0);
       context.clearRect(0, 0, rect.width, rect.height);
       context.fillStyle = "#24251f";
       context.fillRect(0, 0, rect.width, rect.height);
@@ -88,29 +189,38 @@ export default function CanvasView({
         context.fillStyle = settings.background.color;
         context.fillRect(left, top, screenWidth, screenHeight);
       }
-      context.translate(left, top);
-      context.scale(zoom, zoom);
-      if (showOriginal && originalRef.current) {
-        context.drawImage(originalRef.current, 0, 0, artwork.width, artwork.height);
+
+      if (previewMode === "original" && originalRef.current) {
+        context.drawImage(originalRef.current, left, top, screenWidth, screenHeight);
+      } else if ((previewMode === "depth" || previewMode === "scale" || previewMode === "subject") && previewCanvas) {
+        context.imageSmoothingEnabled = true;
+        context.drawImage(previewCanvas, left, top, screenWidth, screenHeight);
+      } else if (previewMode === "subject" && !previewCanvas) {
+        context.fillStyle = "#11120f";
+        context.fillRect(left, top, screenWidth, screenHeight);
       } else {
-        context.lineJoin = "round";
-        for (const tile of artwork.tiles) {
-          context.beginPath();
-          tile.vertices.forEach((point, index) => {
-            if (index === 0) context.moveTo(point.x, point.y);
-            else context.lineTo(point.x, point.y);
-          });
-          context.closePath();
-          context.fillStyle = rgba(tile.fill);
-          context.fill();
-          if (settings.border.enabled && settings.border.width > 0) {
-            context.strokeStyle = settings.border.color;
-            context.lineWidth = settings.border.width;
-            context.stroke();
+        for (const layer of artwork.layers) {
+          const mask = layer.maskId ? maskCanvases.get(layer.maskId) : undefined;
+          if (!mask) {
+            drawLayer(context, layer, settings, left, top, zoom);
+            continue;
           }
+          const layerCanvas = document.createElement("canvas");
+          layerCanvas.width = canvas.width;
+          layerCanvas.height = canvas.height;
+          const layerContext = layerCanvas.getContext("2d");
+          if (!layerContext) continue;
+          layerContext.setTransform(ratio, 0, 0, ratio, 0, 0);
+          drawLayer(layerContext, layer, settings, left, top, zoom);
+          layerContext.globalCompositeOperation = "destination-in";
+          layerContext.imageSmoothingEnabled = true;
+          layerContext.drawImage(mask, left, top, screenWidth, screenHeight);
+          context.drawImage(layerCanvas, 0, 0, rect.width, rect.height);
         }
         if (artwork.regions && settings.mix.seamWidth > 0) {
           context.save();
+          context.translate(left, top);
+          context.scale(zoom, zoom);
           context.strokeStyle = settings.mix.seamColor;
           context.lineWidth = settings.mix.seamWidth;
           if (settings.mix.feather > 0) {
@@ -118,12 +228,7 @@ export default function CanvasView({
             context.shadowBlur = settings.mix.feather * 2;
           }
           for (const region of artwork.regions) {
-            context.beginPath();
-            region.vertices.forEach((point, index) => {
-              if (index === 0) context.moveTo(point.x, point.y);
-              else context.lineTo(point.x, point.y);
-            });
-            context.closePath();
+            pathPolygon(context, region.vertices);
             context.stroke();
           }
           context.restore();
@@ -142,7 +247,7 @@ export default function CanvasView({
       observer.disconnect();
       window.removeEventListener("aperiodic-redraw", draw);
     };
-  }, [artwork, camera, settings, showOriginal]);
+  }, [artwork, camera, maskCanvases, previewCanvas, previewMode, settings]);
 
   const handlePointerDown = (event: React.PointerEvent) => {
     event.currentTarget.setPointerCapture(event.pointerId);
@@ -201,7 +306,7 @@ export default function CanvasView({
     <div className="canvas-shell" ref={containerRef} data-testid="canvas-shell">
       <canvas
         ref={canvasRef}
-        aria-label={showOriginal ? "Original image preview" : `${artwork?.label ?? "Aperiodic"} mosaic preview`}
+        aria-label={`${previewMode === "mosaic" ? artwork?.label ?? "Aperiodic" : previewMode} preview`}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}

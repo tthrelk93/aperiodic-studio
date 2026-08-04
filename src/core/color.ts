@@ -1,6 +1,7 @@
 import earcut from "earcut";
-import { polygonArea, polygonCentroid } from "./math";
-import type { GeometryTile, Point, RGBA, SamplingMode, SourceImage, TilePolygon } from "./types";
+import { bounds, polygonArea, polygonCentroid } from "./math";
+import { sampleField } from "./depth";
+import type { GeometryTile, Point, RasterMask, RGBA, SamplingMode, SourceImage, TilePolygon } from "./types";
 
 function clamp(value: number, minimum: number, maximum: number): number {
   return Math.min(maximum, Math.max(minimum, value));
@@ -70,7 +71,39 @@ function halton(index: number, base: number): number {
   return result;
 }
 
-function averageColor(image: SourceImage, vertices: Point[]): RGBA {
+function maskAt(mask: RasterMask | undefined, image: SourceImage, point: Point): number {
+  if (!mask) return 1;
+  return sampleField(mask, (point.x / image.width) * (mask.width - 1), (point.y / image.height) * (mask.height - 1));
+}
+
+function visibleSample(image: SourceImage, vertices: Point[], mask: RasterMask | undefined): Point {
+  const centroid = polygonCentroid(vertices);
+  if (!mask || maskAt(mask, image, centroid) > 1 / 255) return centroid;
+  const flattened = vertices.flatMap((point) => [point.x, point.y]);
+  const indices = earcut(flattened);
+  let best = centroid;
+  let bestAlpha = 0;
+  for (let index = 1; index <= 64; index += 1) {
+    const triangleOffset = (index * 3) % Math.max(3, indices.length);
+    const a = vertices[indices[triangleOffset - (triangleOffset % 3)] ?? 0];
+    const b = vertices[indices[triangleOffset - (triangleOffset % 3) + 1] ?? 1 % vertices.length];
+    const c = vertices[indices[triangleOffset - (triangleOffset % 3) + 2] ?? 2 % vertices.length];
+    const root = Math.sqrt(halton(index, 2));
+    const other = halton(index, 3);
+    const point = {
+      x: (1 - root) * a.x + root * (1 - other) * b.x + root * other * c.x,
+      y: (1 - root) * a.y + root * (1 - other) * b.y + root * other * c.y
+    };
+    const alpha = maskAt(mask, image, point);
+    if (alpha > bestAlpha) {
+      best = point;
+      bestAlpha = alpha;
+    }
+  }
+  return best;
+}
+
+function averageColor(image: SourceImage, vertices: Point[], mask?: RasterMask): RGBA {
   const flattened = vertices.flatMap((point) => [point.x, point.y]);
   const indices = earcut(flattened);
   if (indices.length < 3) return finishColor(bilinear(image, polygonCentroid(vertices)));
@@ -86,6 +119,7 @@ function averageColor(image: SourceImage, vertices: Point[]): RGBA {
   }
   const sampleCount = clamp(Math.round(Math.sqrt(Math.abs(polygonArea(vertices))) * 1.25), 16, 64);
   const sum: [number, number, number, number] = [0, 0, 0, 0];
+  let totalWeight = 0;
   for (let sampleIndex = 1; sampleIndex <= sampleCount; sampleIndex += 1) {
     const areaTarget = halton(sampleIndex, 5) * totalArea;
     const triangle = triangles.find((candidate) => areaTarget <= candidate.cumulative) ?? triangles[triangles.length - 1];
@@ -96,19 +130,54 @@ function averageColor(image: SourceImage, vertices: Point[]): RGBA {
       y: (1 - root) * triangle.a.y + root * (1 - other) * triangle.b.y + root * other * triangle.c.y
     };
     const color = bilinear(image, point);
-    for (let channel = 0; channel < 4; channel += 1) sum[channel] += color[channel];
+    const weight = maskAt(mask, image, point);
+    totalWeight += weight;
+    for (let channel = 0; channel < 4; channel += 1) sum[channel] += color[channel] * weight;
   }
-  return finishColor(sum, sampleCount);
+  return totalWeight > 1e-6 ? finishColor(sum, totalWeight) : finishColor(bilinear(image, visibleSample(image, vertices, mask)));
 }
 
-export function colorizeTiles(tiles: GeometryTile[], image: SourceImage, mode: SamplingMode): TilePolygon[] {
-  return tiles.map((tile) => ({
-    ...tile,
-    fill:
-      mode === "center"
-        ? finishColor(bilinear(image, polygonCentroid(tile.vertices)))
-        : averageColor(image, tile.vertices)
-  }));
+function maskIntegral(mask: RasterMask): Uint32Array {
+  const width = mask.width + 1;
+  const integral = new Uint32Array(width * (mask.height + 1));
+  for (let y = 0; y < mask.height; y += 1) {
+    let row = 0;
+    for (let x = 0; x < mask.width; x += 1) {
+      row += mask.alpha[y * mask.width + x] > 0 ? 1 : 0;
+      integral[(y + 1) * width + x + 1] = integral[y * width + x + 1] + row;
+    }
+  }
+  return integral;
 }
 
-export const colorInternals = { srgbToLinear, linearToSrgb, bilinear, averageColor };
+function hasMaskCoverage(tile: GeometryTile, image: SourceImage, mask: RasterMask, integral: Uint32Array): boolean {
+  const tileBounds = bounds(tile.vertices);
+  const x0 = Math.max(0, Math.floor((tileBounds.minX / image.width) * (mask.width - 1)));
+  const y0 = Math.max(0, Math.floor((tileBounds.minY / image.height) * (mask.height - 1)));
+  const x1 = Math.min(mask.width - 1, Math.ceil((tileBounds.maxX / image.width) * (mask.width - 1)));
+  const y1 = Math.min(mask.height - 1, Math.ceil((tileBounds.maxY / image.height) * (mask.height - 1)));
+  const width = mask.width + 1;
+  const sum = integral[(y1 + 1) * width + x1 + 1] - integral[y0 * width + x1 + 1] -
+    integral[(y1 + 1) * width + x0] + integral[y0 * width + x0];
+  return sum > 0;
+}
+
+export function colorizeTiles(
+  tiles: GeometryTile[],
+  image: SourceImage,
+  mode: SamplingMode,
+  mask?: RasterMask
+): TilePolygon[] {
+  const integral = mask ? maskIntegral(mask) : undefined;
+  return tiles
+    .filter((tile) => !mask || hasMaskCoverage(tile, image, mask, integral!))
+    .map((tile) => ({
+      ...tile,
+      fill:
+        mode === "center"
+          ? finishColor(bilinear(image, visibleSample(image, tile.vertices, mask)))
+          : averageColor(image, tile.vertices, mask)
+    }));
+}
+
+export const colorInternals = { srgbToLinear, linearToSrgb, bilinear, averageColor, maskAt, visibleSample };
